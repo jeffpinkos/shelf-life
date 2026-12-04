@@ -1,0 +1,92 @@
+name: shelf-life
+
+x-app: &app
+  build:
+    context: .
+    target: runtime
+  image: shelf-life-app:local
+
+services:
+  db:
+    image: postgres:18-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: shelf_life
+      POSTGRES_USER: shelf_life
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run python3 manage.py start to create local credentials}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5438}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shelf_life -d shelf_life"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  app:
+    <<: *app
+    restart: unless-stopped
+    user: "${LOCAL_UID:-10001}:${LOCAL_GID:-10001}"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://shelf_life:${POSTGRES_PASSWORD}@db:5432/shelf_life
+      DATA_DIR: /app/data
+      PORT: ${APP_PORT:-4317}
+    ports:
+      - "127.0.0.1:${APP_PORT:-4317}:${APP_PORT:-4317}"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','4317')+'/api/health', timeout=3).read()"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+      start_period: 10s
+
+  test-db:
+    image: postgres:18-bookworm
+    profiles: ["test"]
+    environment:
+      POSTGRES_DB: shelf_life_test
+      POSTGRES_USER: shelf_life_test
+      POSTGRES_PASSWORD: shelf_life_test
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shelf_life_test -d shelf_life_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  test:
+    <<: *app
+    profiles: ["test"]
+    depends_on:
+      test-db:
+        condition: service_healthy
+    environment:
+      TEST_DATABASE_URL: postgresql://shelf_life_test:shelf_life_test@test-db:5432/shelf_life_test
+    command: ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
+
+  browser-test:
+    build:
+      context: .
+      target: browser-tests
+    image: shelf-life-browser-tests:local
+    profiles: ["test"]
+    depends_on:
+      test-db:
+        condition: service_healthy
+    environment:
+      TEST_DATABASE_URL: postgresql://shelf_life_test:shelf_life_test@test-db:5432/shelf_life_test
+      EVIDENCE_DIR: /evidence
+    volumes:
+      - /tmp/shelf-life-browser-evidence:/evidence
+    command: ["python", "-B", "tests/browser_checks.py"]
+
+volumes:
+  postgres-data:
+    name: shelf-life-postgres
