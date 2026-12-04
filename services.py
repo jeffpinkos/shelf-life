@@ -31,12 +31,13 @@ from db_schema import apply_schema
 from collection_tools import CollectionTools
 
 from daos import CollectionDAO
+from session_dao import SessionDAO
 
 class CollectionService(CollectionTools):
     # A transaction-scoped database lock also protects duplicate checks across processes.
     WRITE_LOCK = 73583117
 
-    def __init__(self, directory, database_url=None):
+    def __init__(self, directory, database_url=None, session_dao=None):
         self.database_url = database_url or os.environ.get("DATABASE_URL")
         if not self.database_url:
             raise RuntimeError("DATABASE_URL is required. Start Shelf Life with Start.command or python3 manage.py start.")
@@ -46,6 +47,7 @@ class CollectionService(CollectionTools):
         self.images.mkdir(exist_ok=True)
         self.lock = threading.RLock()
         self.dao = CollectionDAO(self)
+        self.session_dao = session_dao if session_dao is not None else SessionDAO()
         with self.write() as db:
             apply_schema(db, ROOT)
 
@@ -238,20 +240,24 @@ class CollectionService(CollectionTools):
 
     def create_session(self, data):
         fields = self.session_fields(data)
-        status = data.get("status") or None
-        if status is not None and status not in STATUSES:
+        status = data.get("status")
+        if status == "" or status is None:
+            status = None
+        if status is not None and (not isinstance(status, str) or status not in STATUSES):
             raise Problem("Choose a valid item status.")
+        try:
+            uuid.UUID(fields["item_id"])
+        except (ValueError, TypeError, AttributeError):
+            raise Problem("Choose a valid collection entry.")
         key, timestamp = str(uuid.uuid4()), now()
         with self.write() as db:
-            item = self.require(db, "items", fields["item_id"])
-            db.execute("""INSERT INTO sessions
-                (id,item_id,occurred_on,minutes,amount,unit,position,notes,created_at,updated_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (key, fields["item_id"], fields["occurred_on"], fields["minutes"], fields["amount"],
-                 fields["unit"], fields["position"], fields["notes"], timestamp, timestamp))
-            if status is not None or item["status"] == "not_started":
-                db.execute("UPDATE items SET status=%s, updated_at=%s, next_up=CASE WHEN %s IN (\'completed\',\'abandoned\') THEN false ELSE next_up END WHERE id=%s",
-                           (status or "in_progress", timestamp, status or "in_progress", item["id"]))
+            item = self.session_dao.find_active_item(db, fields["item_id"])
+            if item is None:
+                raise Problem("That entry no longer exists.", 404, "not_found")
+            self.session_dao.insert(db, key, fields, timestamp)
+            next_status = status or ("in_progress" if item["status"] == "not_started" else None)
+            if next_status is not None:
+                self.session_dao.update_item_status(db, fields["item_id"], next_status, timestamp)
         return {"id": key}
 
 
